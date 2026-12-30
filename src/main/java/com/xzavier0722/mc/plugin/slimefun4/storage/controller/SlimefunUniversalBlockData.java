@@ -9,6 +9,8 @@ import org.bukkit.Location;
 
 public class SlimefunUniversalBlockData extends SlimefunUniversalData {
     private volatile BlockPosition lastPresent;
+    private BlockDataController indexOwner;
+    private volatile Location indexedLocation;
 
     public SlimefunUniversalBlockData(UUID uuid, String sfId) {
         super(uuid, sfId);
@@ -32,9 +34,41 @@ public class SlimefunUniversalBlockData extends SlimefunUniversalData {
         setTraitData(UniversalDataTrait.BLOCK, LocationUtils.getLocKey(lastPresent.toLocation()));
     }
 
-    public void setLastPresent(BlockPosition bp) {
+    public synchronized void setLastPresent(BlockPosition bp) {
+        var target = bp.toLocation();
+        setTraitData(UniversalDataTrait.BLOCK, LocationUtils.getLocKey(target));
         this.lastPresent = bp;
-        setTraitData(UniversalDataTrait.BLOCK, LocationUtils.getLocKey(bp.toLocation()));
+        if (indexOwner != null) {
+            indexAt(target);
+        }
+    }
+
+    synchronized void attachIndex(BlockDataController owner) {
+        if (isPendingRemove() || indexOwner == owner) {
+            return;
+        }
+        detachIndex();
+        indexOwner = owner;
+        if (lastPresent != null) {
+            indexAt(lastPresent.toLocation());
+        }
+    }
+
+    synchronized void detachIndex() {
+        if (indexOwner != null) {
+            indexAt(null);
+            indexOwner = null;
+        }
+    }
+
+    private void indexAt(Location target) {
+        var previous = indexedLocation;
+        indexedLocation = target;
+        indexOwner.updateUniversalIndex(this, previous, target);
+    }
+
+    boolean isIndexedAt(Location location) {
+        return location.equals(indexedLocation);
     }
 
     public void setLastPresent(Location l) {
@@ -61,6 +95,13 @@ public class SlimefunUniversalBlockData extends SlimefunUniversalData {
             return null;
         }
 
+        return restoreLocation(data);
+    }
+
+    private synchronized BlockPosition restoreLocation(String data) {
+        if (lastPresent != null) {
+            return lastPresent;
+        }
         try {
             lastPresent = new BlockPosition(LocationUtils.toLocation(data));
         } catch (RuntimeException e) {
@@ -72,6 +113,9 @@ public class SlimefunUniversalBlockData extends SlimefunUniversalData {
             oldLocationFix(data);
         }
 
+        if (indexOwner != null && lastPresent != null) {
+            indexAt(lastPresent.toLocation());
+        }
         return lastPresent;
     }
 

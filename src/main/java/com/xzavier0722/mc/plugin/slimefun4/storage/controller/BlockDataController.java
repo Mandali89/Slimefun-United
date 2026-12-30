@@ -33,6 +33,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -69,10 +70,18 @@ public class BlockDataController extends ADataController {
      * Cached universal data entries.
      */
     private final Map<UUID, SlimefunUniversalData> loadedUniversalData;
+    // Only private, immutable-in-use Location snapshots are keys. Multiple records
+    // may temporarily share a location during migration or recovery.
+    private final Map<Location, Set<SlimefunUniversalBlockData>> universalByLocation = new ConcurrentHashMap<>();
     /**
      * Cached block inventory snapshots.
      */
     private final Map<String, InvSnapshot> invSnapshots;
+    /**
+     * Monotonic version bumped whenever the location -> block data mapping changes.
+     * Consumers such as EnergyNet may cache resolved containers while this is unchanged.
+     */
+    private final AtomicLong blockDataCacheVersion = new AtomicLong();
     /**
      * Global controller lock used to guard data loading. See {@link ScopedLock}.
      */
@@ -171,7 +180,8 @@ public class BlockDataController extends ADataController {
                 .runTaskTimerAsynchronously(
                         p,
                         new DelayedSavingLooperTask(
-                                forceSavePeriod, () -> new HashMap<>(delayedWriteTasks), delayedWriteTasks::remove),
+                                forceSavePeriod, () -> new HashMap<>(delayedWriteTasks),
+                                (key, task) -> delayedWriteTasks.remove(key, task)),
                         20,
                         20);
     }
@@ -283,6 +293,7 @@ public class BlockDataController extends ADataController {
         }
 
         uniData.initLastPresent();
+        uniData.attachIndex(this);
 
         return uniData;
     }
@@ -433,7 +444,9 @@ public class BlockDataController extends ADataController {
             }
         }
 
-        loadedUniversalData.remove(uuid);
+        if (loadedUniversalData.remove(uuid, toRemove) && toRemove instanceof SlimefunUniversalBlockData block) {
+            block.detachIndex();
+        }
     }
 
     void removeBlockDirectly(Location l) {
@@ -625,19 +638,44 @@ public class BlockDataController extends ADataController {
     public Optional<SlimefunUniversalBlockData> getUniversalBlockDataFromCache(@Nonnull Location l) {
         checkDestroy();
 
-        for (SlimefunUniversalData uniData : loadedUniversalData.values()) {
-            if (uniData instanceof SlimefunUniversalBlockData ubd) {
-                if (!ubd.isDataLoaded() || ubd.getLastPresent() == null) {
-                    continue;
-                }
-
-                if (l.equals(ubd.getLastPresent().toLocation())) {
-                    return Optional.of(ubd);
-                }
+        var matches = universalByLocation.get(l);
+        if (matches == null) {
+            return Optional.empty();
+        }
+        for (var block : matches) {
+            if (block.isDataLoaded() && !block.isPendingRemove() && block.isIndexedAt(l)) {
+                return Optional.of(block);
             }
         }
 
         return Optional.empty();
+    }
+
+    public long getBlockDataCacheVersion() {
+        return blockDataCacheVersion.get();
+    }
+
+    public void markBlockDataCacheChanged() {
+        blockDataCacheVersion.incrementAndGet();
+    }
+
+    void updateUniversalIndex(SlimefunUniversalBlockData block, Location previous, Location current) {
+        if (previous != null) {
+            universalByLocation.computeIfPresent(previous, (key, blocks) -> {
+                blocks.remove(block);
+                return blocks.isEmpty() ? null : blocks;
+            });
+        }
+        if (current != null) {
+            universalByLocation.compute(current, (key, blocks) -> {
+                if (blocks == null) {
+                    blocks = ConcurrentHashMap.newKeySet();
+                }
+                blocks.add(block);
+                return blocks;
+            });
+        }
+        markBlockDataCacheChanged();
     }
 
     /**
@@ -1073,6 +1111,9 @@ public class BlockDataController extends ADataController {
                     if (lStr != null && !lStr.isBlank()) {
                         ubd.setLastPresent(LocationUtils.toLocation(lStr));
                     }
+                    if (loadedUniversalData.get(ubd.getUUID()) == ubd) {
+                        ubd.attachIndex(this);
+                    }
 
                     var sfItem = SlimefunItem.getById(ubd.getSfId());
 
@@ -1219,6 +1260,7 @@ public class BlockDataController extends ADataController {
     public void removeAllDataInChunk(Chunk chunk) {
         var cKey = LocationUtils.getChunkKey(chunk);
         var cache = loadedChunk.remove(cKey);
+        markBlockDataCacheChanged();
 
         if (cache != null && cache.isDataLoaded()) {
             cache.getAllBlockData().forEach(this::clearBlockCacheAndTasks);
@@ -1250,6 +1292,7 @@ public class BlockDataController extends ADataController {
 
         // 4. remove chunk cache
         loadedChunk.entrySet().removeIf(entry -> entry.getKey().startsWith(prefix));
+        markBlockDataCacheChanged();
     }
 
     public void removeAllDataInWorldAsync(World world, Runnable onFinishedCallback) {
@@ -1395,17 +1438,47 @@ public class BlockDataController extends ADataController {
         super.shutdown();
     }
 
+    static final class DelayedDataUpdate {
+        final String dataKey;
+        final LocationKey scopeKey;
+        final RecordKey key;
+        final LinkedKey linkedKey;
+        final Runnable task;
+
+        DelayedDataUpdate(
+                String dataKey, LocationKey scopeKey, RecordKey key, LinkedKey linkedKey, Runnable task) {
+            this.dataKey = dataKey;
+            this.scopeKey = scopeKey;
+            this.key = key;
+            this.linkedKey = linkedKey;
+            this.task = task;
+        }
+    }
+
     void scheduleDelayedBlockDataUpdate(SlimefunBlockData blockData, String key) {
-        var scopeKey = new LocationKey(DataScope.NONE, blockData.getLocation());
-        var reqKey = new RecordKey(DataScope.BLOCK_DATA);
-        reqKey.addCondition(FieldKey.LOCATION, blockData.getKey());
-        reqKey.addCondition(FieldKey.DATA_KEY, key);
-        if (enableDelayedSaving) {
-            scheduleDelayedUpdateTask(
+        // Rebuilding the LocationKey/RecordKey/LinkedKey/lambda on every setData call dominated
+        // the hot energy path. Keep one immutable template per container for the repeatedly written
+        // key; every write still happens, with the exact same keys and scheduling semantics.
+        var update = blockData.getLastDelayedUpdate();
+        if (update == null || !update.dataKey.equals(key)) {
+            var scopeKey = new LocationKey(DataScope.NONE, blockData.getLocation());
+            var reqKey = new RecordKey(DataScope.BLOCK_DATA);
+            reqKey.addCondition(FieldKey.LOCATION, blockData.getKey());
+            reqKey.addCondition(FieldKey.DATA_KEY, key);
+            update = new DelayedDataUpdate(
+                    key,
+                    scopeKey,
+                    reqKey,
                     new LinkedKey(scopeKey, reqKey),
-                    () -> scheduleBlockDataUpdate(scopeKey, reqKey, blockData.getKey(), key, blockData.getData(key)));
+                    () -> scheduleBlockDataUpdate(
+                            scopeKey, reqKey, blockData.getKey(), key, blockData.getData(key)));
+            blockData.setLastDelayedUpdate(update);
+        }
+        if (enableDelayedSaving) {
+            scheduleDelayedUpdateTask(update.linkedKey, update.task);
         } else {
-            scheduleBlockDataUpdate(scopeKey, reqKey, blockData.getKey(), key, blockData.getData(key));
+            scheduleBlockDataUpdate(
+                    update.scopeKey, update.key, blockData.getKey(), key, blockData.getData(key));
         }
     }
 
@@ -1437,12 +1510,16 @@ public class BlockDataController extends ADataController {
         if (val == null) {
             scheduleDeleteTask(scopeKey, reqKey, false);
         } else {
+            // Do not mutate the cached template key; build the write key for this execution.
+            var writeKey = new RecordKey(DataScope.BLOCK_DATA);
+            writeKey.addCondition(FieldKey.LOCATION, lKey);
+            writeKey.addCondition(FieldKey.DATA_KEY, key);
+            writeKey.addField(FieldKey.DATA_VALUE);
             var data = new RecordSet();
-            reqKey.addField(FieldKey.DATA_VALUE);
             data.put(FieldKey.LOCATION, lKey);
             data.put(FieldKey.DATA_KEY, key);
             data.put(FieldKey.DATA_VALUE, DataUtils.blockDataBase64(val));
-            scheduleWriteTask(scopeKey, reqKey, data, true);
+            scheduleWriteTask(scopeKey, writeKey, data, true);
         }
     }
 
@@ -1478,8 +1555,7 @@ public class BlockDataController extends ADataController {
         synchronized (delayedWriteTasks) {
             var task = delayedWriteTasks.get(key);
 
-            if (task != null && !task.isExecuted()) {
-                task.setRunAfter(delayedSecond, TimeUnit.SECONDS);
+            if (task != null && task.rescheduleIfPending(delayedSecond, TimeUnit.SECONDS)) {
                 return;
             }
 

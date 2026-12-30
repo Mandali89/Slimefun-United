@@ -31,6 +31,7 @@ import io.github.thebusybiscuit.slimefun4.api.ErrorReport;
 import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItem;
 import io.github.thebusybiscuit.slimefun4.core.ticker.TickLocation;
 import io.github.thebusybiscuit.slimefun4.implementation.Slimefun;
+import io.github.thebusybiscuit.slimefun4.implementation.items.electric.EnergyRegulator;
 import me.mrCookieSlime.Slimefun.Objects.handlers.BlockTicker;
 
 /**
@@ -58,7 +59,8 @@ public class TickerTask implements Runnable {
 
     private int tickRate;
     private boolean halted = false;
-    private boolean running = false;
+    private final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean();
+    private int regulatorPhases = 1;
 
     @Setter
     private volatile boolean paused = false;
@@ -71,6 +73,10 @@ public class TickerTask implements Runnable {
      */
     public void start(@Nonnull Slimefun plugin) {
         this.tickRate = Slimefun.getCfg().getInt("URID.custom-ticker-delay");
+        // Spread regulators over five ticks by default.
+        // The JVM property can still override the phase count.
+        regulatorPhases = Math.max(1, Math.min(tickRate / 2,
+                Integer.getInteger("bitcraft.regulatorPhases", 5)));
 
         BukkitScheduler scheduler = plugin.getServer().getScheduler();
         scheduler.runTaskTimerAsynchronously(plugin, this, 100L, tickRate);
@@ -80,7 +86,7 @@ public class TickerTask implements Runnable {
      * This method resets this {@link TickerTask} to run again.
      */
     private void reset() {
-        running = false;
+        running.set(false);
     }
 
     @Override
@@ -89,13 +95,10 @@ public class TickerTask implements Runnable {
             return;
         }
 
+        if (!running.compareAndSet(false, true)) {
+            return;
+        }
         try {
-            // If this method is actually still running... DON'T
-            if (running) {
-                return;
-            }
-
-            running = true;
             Slimefun.getProfiler().start();
             Set<BlockTicker> tickers = new HashSet<>();
 
@@ -117,7 +120,6 @@ public class TickerTask implements Runnable {
                 ticker.startNewTick();
             }
 
-            reset();
             Slimefun.getProfiler().stop();
         } catch (Exception | LinkageError x) {
             Slimefun.logger()
@@ -126,6 +128,7 @@ public class TickerTask implements Runnable {
                             x,
                             () -> "An Exception was caught while ticking the Block Tickers Task for Slimefun v"
                                     + Slimefun.getVersion());
+        } finally {
             reset();
         }
     }
@@ -171,12 +174,7 @@ public class TickerTask implements Runnable {
                      * We are inserting a new timestamp because synchronized actions
                      * are always ran with a 50ms delay (1 game tick)
                      */
-                    Slimefun.runSync(() -> {
-                        if (blockData.isPendingRemove()) {
-                            return;
-                        }
-                        tickBlock(l, item, blockData, System.nanoTime());
-                    });
+                    scheduleSynchronized(l, item, blockData);
                 } else {
                     long timestamp = Slimefun.getProfiler().newEntry();
                     item.getBlockTicker().update();
@@ -209,12 +207,7 @@ public class TickerTask implements Runnable {
                      * We are inserting a new timestamp because synchronized actions
                      * are always ran with a 50ms delay (1 game tick)
                      */
-                    Slimefun.runSync(() -> {
-                        if (data.isPendingRemove()) {
-                            return;
-                        }
-                        tickBlock(l, item, data, System.nanoTime());
-                    });
+                    scheduleSynchronized(l, item, data);
                 } else {
                     long timestamp = Slimefun.getProfiler().newEntry();
                     item.getBlockTicker().update();
@@ -229,6 +222,25 @@ public class TickerTask implements Runnable {
     }
 
     @ParametersAreNonnullByDefault
+    private void scheduleSynchronized(Location location, SlimefunItem item, ASlimefunDataContainer data) {
+        int delay = 0;
+        if (regulatorPhases > 1 && item.getClass() == EnergyRegulator.class) {
+            int x = location.getBlockX();
+            int z = location.getBlockZ();
+            delay = Math.floorMod((x >> 4) * 31 + (z >> 4) * 17 + x + z + location.getBlockY(), regulatorPhases);
+        }
+        final int phase = delay;
+        Slimefun.runSync(() -> {
+            if (data.isPendingRemove() || !data.isDataLoaded()
+                    || (phase > 0 && (StorageCacheUtils.getBlock(location) != data
+                            || !location.getWorld().isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)))) {
+                Slimefun.getProfiler().scheduleEntries(-1);
+                return;
+            }
+            tickBlock(location, item, data, System.nanoTime());
+        }, phase);
+    }
+
     private void tickBlock(Location l, SlimefunItem item, ASlimefunDataContainer data, long timestamp) {
         try {
             if (item.getBlockTicker().isUniversal()) {

@@ -47,6 +47,7 @@ public class SlimefunChunkData extends ADataContainer {
         var re = new SlimefunBlockData(l, sfId);
         re.setIsDataLoaded(true);
         sfBlocks.put(lKey, re);
+        Slimefun.getDatabaseManager().getBlockDataController().markBlockDataCacheChanged();
 
         var preset = BlockMenuPreset.getPreset(sfId);
         if (preset != null) {
@@ -84,6 +85,7 @@ public class SlimefunChunkData extends ADataContainer {
         } else {
             sfBlocks.putIfAbsent(data.getKey(), data);
         }
+        Slimefun.getDatabaseManager().getBlockDataController().markBlockDataCacheChanged();
     }
 
     SlimefunBlockData getBlockCacheInternal(String lKey) {
@@ -99,6 +101,7 @@ public class SlimefunChunkData extends ADataContainer {
 
     void removeAllCacheInternal() {
         sfBlocks.clear();
+        Slimefun.getDatabaseManager().getBlockDataController().markBlockDataCacheChanged();
     }
 
     boolean hasBlockCache(String lKey) {
@@ -107,6 +110,7 @@ public class SlimefunChunkData extends ADataContainer {
 
     SlimefunBlockData removeBlockDataCacheInternal(String lKey) {
         var re = isDataLoaded() ? sfBlocks.remove(lKey) : sfBlocks.put(lKey, INVALID_BLOCK_DATA);
+        Slimefun.getDatabaseManager().getBlockDataController().markBlockDataCacheChanged();
         return re == INVALID_BLOCK_DATA ? null : re;
     }
 

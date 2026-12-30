@@ -6,7 +6,6 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import javax.annotation.ParametersAreNonnullByDefault;
 import javax.annotation.ParametersAreNullableByDefault;
-import lombok.ToString;
 import me.mrCookieSlime.Slimefun.api.inventory.BlockMenu;
 import org.bukkit.Location;
 import org.bukkit.inventory.ItemStack;
@@ -20,10 +19,10 @@ import org.bukkit.inventory.ItemStack;
  *
  * @see ASlimefunDataContainer
  */
-@ToString
 public class SlimefunBlockData extends ASlimefunDataContainer {
     private final Location location;
     private volatile BlockMenu menu;
+    private volatile BlockDataController.DelayedDataUpdate lastDelayedUpdate;
 
     @ParametersAreNonnullByDefault
     SlimefunBlockData(Location location, String sfId) {
@@ -91,5 +90,18 @@ public class SlimefunBlockData extends ASlimefunDataContainer {
         }
 
         return re;
+    }
+
+    BlockDataController.DelayedDataUpdate getLastDelayedUpdate() {
+        return lastDelayedUpdate;
+    }
+
+    void setLastDelayedUpdate(BlockDataController.DelayedDataUpdate update) {
+        lastDelayedUpdate = update;
+    }
+
+    @Override
+    public String toString() {
+        return "SlimefunBlockData(location=" + location + ", menu=" + menu + ")";
     }
 }

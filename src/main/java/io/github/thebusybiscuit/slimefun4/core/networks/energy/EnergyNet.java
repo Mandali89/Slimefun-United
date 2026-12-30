@@ -1,5 +1,6 @@
 package io.github.thebusybiscuit.slimefun4.core.networks.energy;
 
+import com.xzavier0722.mc.plugin.slimefun4.storage.controller.ASlimefunDataContainer;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.SlimefunBlockData;
 import com.xzavier0722.mc.plugin.slimefun4.storage.util.StorageCacheUtils;
 import io.github.thebusybiscuit.slimefun4.api.ErrorReport;
@@ -43,9 +44,34 @@ public class EnergyNet extends Network implements HologramOwner {
 
     private static final int RANGE = 6;
 
+    // Addons may override the location-only accessor. Only bypass its storage
+    // lookup when the runtime class inherits the default implementation.
+    private record ChargeAccess(boolean defaultReader, boolean defaultWriter) {}
+
+    private static final ClassValue<ChargeAccess> CHARGE_ACCESS = new ClassValue<>() {
+        @Override
+        protected ChargeAccess computeValue(Class<?> type) {
+            try {
+                boolean reader = type.getMethod("getChargeLong", Location.class).getDeclaringClass()
+                        == EnergyNetComponent.class;
+                boolean writer = reader
+                        && type.getMethod("getCharge", Location.class).getDeclaringClass() == EnergyNetComponent.class
+                        && type.getMethod("getChargeLong", Location.class, ASlimefunDataContainer.class)
+                                .getDeclaringClass() == EnergyNetComponent.class
+                        && type.getMethod("setCharge", Location.class, long.class).getDeclaringClass()
+                                == EnergyNetComponent.class;
+                return new ChargeAccess(reader, writer);
+            } catch (NoSuchMethodException | SecurityException ex) {
+                return new ChargeAccess(false, false);
+            }
+        }
+    };
+
     private final Map<Location, EnergyNetProvider> generators = new HashMap<>();
     private final Map<Location, EnergyNetComponent> capacitors = new HashMap<>();
     private final Map<Location, EnergyNetComponent> consumers = new HashMap<>();
+    private final Map<Location, ASlimefunDataContainer> dataCache = new HashMap<>();
+    private long dataCacheVersion = Long.MIN_VALUE;
 
     protected EnergyNet(@Nonnull Location l) {
         super(Slimefun.getNetworkManager(), l);
@@ -161,7 +187,7 @@ public class EnergyNet extends Network implements HologramOwner {
                 for (Map.Entry<Location, EnergyNetComponent> entry : consumers.entrySet()) {
                     Location loc = entry.getKey();
 
-                    var data = StorageCacheUtils.getDataContainer(loc);
+                    var data = getCachedData(loc);
                     if (data == null || data.isPendingRemove()) {
                         continue;
                     }
@@ -183,7 +209,9 @@ public class EnergyNet extends Network implements HologramOwner {
                     }
 
                     long capacity = component.getCapacityLong();
-                    long charge = component.getChargeLong(loc);
+                    long charge = CHARGE_ACCESS.get(component.getClass()).defaultReader()
+                            ? component.getChargeLong(loc, data)
+                            : component.getChargeLong(loc);
 
                     if (charge < capacity) {
                         long availableSpace = capacity - charge;
@@ -212,11 +240,27 @@ public class EnergyNet extends Network implements HologramOwner {
         }
     }
 
+    private ASlimefunDataContainer getCachedData(Location loc) {
+        long version = Slimefun.getDatabaseManager().getBlockDataController().getBlockDataCacheVersion();
+        if (version != dataCacheVersion) {
+            dataCache.clear();
+            dataCacheVersion = version;
+        }
+        var data = dataCache.get(loc);
+        if (data == null) {
+            data = StorageCacheUtils.getDataContainer(loc);
+            if (data != null) {
+                dataCache.put(loc, data);
+            }
+        }
+        return data;
+    }
+
     private void storeRemainingEnergy(long remainingEnergy) {
         for (Map.Entry<Location, EnergyNetComponent> entry : capacitors.entrySet()) {
             Location loc = entry.getKey();
 
-            var data = StorageCacheUtils.getDataContainer(loc);
+            var data = getCachedData(loc);
             if (data == null || data.isPendingRemove() || !data.isDataLoaded()) {
                 continue;
             }
@@ -241,7 +285,7 @@ public class EnergyNet extends Network implements HologramOwner {
         for (Map.Entry<Location, EnergyNetProvider> entry : generators.entrySet()) {
             Location loc = entry.getKey();
 
-            var data = StorageCacheUtils.getDataContainer(loc);
+            var data = getCachedData(loc);
             if (data == null || data.isPendingRemove() || !data.isDataLoaded()) {
                 continue;
             }
@@ -251,16 +295,65 @@ public class EnergyNet extends Network implements HologramOwner {
 
             if (remainingEnergy > 0) {
                 if (remainingEnergy > capacity) {
-                    component.setCharge(loc, capacity);
+                    storeGeneratorCharge(component, loc, data, capacity);
                     remainingEnergy -= capacity;
                 } else {
-                    component.setCharge(loc, remainingEnergy);
+                    storeGeneratorCharge(component, loc, data, remainingEnergy);
                     remainingEnergy = 0;
                 }
             } else {
-                component.setCharge(loc, 0L);
+                storeGeneratorCharge(component, loc, data, 0L);
             }
         }
+    }
+
+    private static void storeGeneratorCharge(
+            EnergyNetProvider provider, Location location, ASlimefunDataContainer data, long charge) {
+        // The default setter already checks for an unchanged charge, but does
+        // another lookup and parses the stored value. Reproduce its no-op case
+        // exactly instead; never skip a custom setter or an addon charge hook.
+        if (CHARGE_ACCESS.get(provider.getClass()).defaultWriter() && charge >= 0) {
+            int capacity = provider.getCapacity();
+            if (capacity <= 0) {
+                // The default setter skips its body for a non-positive capacity.
+                return;
+            }
+            if (charge <= capacity && (charge == 0 || provider.isChargeable())) {
+                String stored = data.getData("energy-charge");
+                if ((stored == null && charge == 0)
+                        || (stored != null && sameCharge(stored, charge))) {
+                    return;
+                }
+            }
+        }
+        provider.setCharge(location, charge);
+    }
+
+    private static boolean sameCharge(String stored, long charge) {
+        // Exact equivalent of stored.equals(Long.toString(charge)) without allocating.
+        int last = stored.length() - 1;
+        if (last < 0) {
+            return false;
+        }
+        if (charge < 0) {
+            if (stored.charAt(0) != '-') {
+                return false;
+            }
+        } else if (stored.charAt(0) == '-') {
+            return false;
+        }
+        long value = charge > 0 ? -charge : charge;
+        int index = last;
+        do {
+            if (index < 0) {
+                return false;
+            }
+            if (stored.charAt(index--) != (char) ('0' - (value % 10))) {
+                return false;
+            }
+            value /= 10;
+        } while (value != 0);
+        return index == (charge < 0 ? 0 : -1);
     }
 
     private long tickAllGenerators(@Nonnull LongConsumer timings) {
@@ -274,7 +367,7 @@ public class EnergyNet extends Network implements HologramOwner {
             SlimefunItem item = (SlimefunItem) provider;
 
             try {
-                var data = StorageCacheUtils.getDataContainer(loc);
+                var data = getCachedData(loc);
                 if (data == null || data.isPendingRemove()) {
                     continue;
                 }
@@ -296,7 +389,10 @@ public class EnergyNet extends Network implements HologramOwner {
                 long energy = provider.getGeneratedOutputLong(loc, data);
 
                 if (provider.isChargeable()) {
-                    energy = NumberUtils.flowSafeAddition(energy, (long) provider.getChargeLong(loc));
+                    long charge = CHARGE_ACCESS.get(provider.getClass()).defaultReader()
+                            ? provider.getChargeLong(loc, data)
+                            : provider.getChargeLong(loc);
+                    energy = NumberUtils.flowSafeAddition(energy, charge);
                 }
 
                 if (provider.willExplode(loc, data)) {
@@ -331,7 +427,26 @@ public class EnergyNet extends Network implements HologramOwner {
         long supply = 0;
 
         for (Map.Entry<Location, EnergyNetComponent> entry : capacitors.entrySet()) {
-            supply = NumberUtils.flowSafeAddition(supply, entry.getValue().getChargeLong(entry.getKey()));
+            EnergyNetComponent component = entry.getValue();
+            Location loc = entry.getKey();
+            long charge;
+            if (CHARGE_ACCESS.get(component.getClass()).defaultReader()) {
+                if (!component.isChargeable()) {
+                    continue;
+                }
+                var data = getCachedData(loc);
+                if (data == null || data.isPendingRemove()) {
+                    continue;
+                }
+                if (!data.isDataLoaded()) {
+                    StorageCacheUtils.requestLoad(data);
+                    continue;
+                }
+                charge = component.getChargeLong(loc, data);
+            } else {
+                charge = component.getChargeLong(loc);
+            }
+            supply = NumberUtils.flowSafeAddition(supply, charge);
         }
 
         return supply;

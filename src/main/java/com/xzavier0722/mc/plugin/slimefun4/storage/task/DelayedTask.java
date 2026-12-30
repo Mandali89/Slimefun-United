@@ -1,10 +1,11 @@
 package com.xzavier0722.mc.plugin.slimefun4.storage.task;
 
 import java.util.concurrent.TimeUnit;
-import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-@Slf4j
 public class DelayedTask {
+    private static final Logger log = LoggerFactory.getLogger(DelayedTask.class);
     private final Runnable task;
     private long runAfter = 0;
     private boolean executed = false;
@@ -18,14 +19,29 @@ public class DelayedTask {
         runAfter = System.currentTimeMillis() + unit.toMillis(delay);
     }
 
-    public synchronized boolean tryRun() {
-        if (System.currentTimeMillis() < runAfter) {
+    public synchronized boolean rescheduleIfPending(long delay, TimeUnit unit) {
+        if (executed) {
+            return false;
+        }
+        setRunAfter(delay, unit);
+        return true;
+    }
+
+    public boolean tryRun() {
+        return tryRun(false);
+    }
+
+    synchronized boolean tryRun(boolean force) {
+        if (executed) {
+            return true;
+        }
+        if (!force && System.currentTimeMillis() < runAfter) {
             return false;
         }
 
         try {
-            executed = true;
             task.run();
+            executed = true;
             return true;
         } catch (Exception e) {
             log.warn("An error occurred while running delayed task", e);
@@ -38,11 +54,6 @@ public class DelayedTask {
     }
 
     public void runUnsafely() {
-        try {
-            executed = true;
-            task.run();
-        } catch (Exception e) {
-            log.warn("An error occurred while running delayed task", e);
-        }
+        tryRun(true);
     }
 }
